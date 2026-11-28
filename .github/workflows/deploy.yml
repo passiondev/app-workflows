@@ -204,9 +204,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
       # Builds run before sign-in, so no build can reach Google credentials, and the credentials file never lands in a build context.
       - name: Build images
         run: |
@@ -224,20 +221,7 @@ jobs:
               exit 1
             fi
             keys+=("$key")
-            (
-              cache_args=(
-                --cache-from="type=gha,scope=deploy-${ENVIRONMENT}-${key}"
-                --cache-to="type=gha,mode=max,scope=deploy-${ENVIRONMENT}-${key}"
-              )
-              if [[ "$ENVIRONMENT" == "production" ]]; then
-                cache_args+=(--cache-from="type=gha,scope=deploy-staging-${key}")
-              fi
-              docker buildx build --pull --provenance=false --load \
-                --file="$dockerfile" \
-                "${build_args[@]/#/--build-arg=}" \
-                "${cache_args[@]}" \
-                --tag="$REGISTRY/$key:$TAG" .
-            ) >"$RUNNER_TEMP/build-$key.log" 2>&1 &
+            docker build --pull --file="$dockerfile" "${build_args[@]/#/--build-arg=}" --tag="$REGISTRY/$key:$TAG" . >"$RUNNER_TEMP/build-$key.log" 2>&1 &
             pids+=("$!")
           done
 
@@ -334,7 +318,7 @@ jobs:
               cfg="$RUNNER_TEMP/gcloud-evidence"
               cp -R "$base_config" "$cfg"
               evidence="$RUNNER_TEMP/staging-release-evidence/staging-release-evidence.json"
-              jq --exit-status 'select(test("^sha256:[a-f0-9]{64}$"))' <<<"$digest" >/dev/null
+              jq -e '.app.digest | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/release.json" >/dev/null
               jq -e --arg sha "$GITHUB_SHA" '.sourceSha == $sha' "$evidence" >/dev/null
               size="$(wc -c < "$evidence")"
               if (( size > 2010000 )); then
