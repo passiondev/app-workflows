@@ -120,30 +120,66 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Scan for secrets
+      - name: Cache gitleaks
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitleaks
+          key: gitleaks-${{ runner.os }}-8.30.1
+
+      - name: Scan secrets and audit npm dependencies
         env:
           GITLEAKS_VERSION: 8.30.1
           GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
         run: |
-          archive="$RUNNER_TEMP/gitleaks.tar.gz"
-          curl --fail --silent --show-error --location --output "$archive" \
-            "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          echo "$GITLEAKS_SHA256  $archive" | sha256sum --check --strict
-          tar --extract --gzip --file="$archive" --directory="$RUNNER_TEMP" gitleaks
-          "$RUNNER_TEMP/gitleaks" git --redact --verbose --no-banner --log-opts=HEAD .
-
-      - name: Audit npm dependencies
-        run: |
           shopt -s lastpipe
+          gitleaks_bin="$HOME/.cache/gitleaks/gitleaks"
+          if [[ ! -x "$gitleaks_bin" ]]; then
+            mkdir -p "$HOME/.cache/gitleaks"
+            archive="$RUNNER_TEMP/gitleaks.tar.gz"
+            curl --fail --silent --show-error --location --output "$archive" \
+              "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+            echo "$GITLEAKS_SHA256  $archive" | sha256sum --check --strict
+            tar --extract --gzip --file="$archive" --directory="$HOME/.cache/gitleaks" gitleaks
+            chmod +x "$gitleaks_bin"
+          fi
+
+          pids=()
+          labels=()
+          logs=()
+
+          "$gitleaks_bin" git --redact --verbose --no-banner --log-opts=HEAD . >"$RUNNER_TEMP/scan-gitleaks.log" 2>&1 &
+          pids+=("$!")
+          labels+=("gitleaks")
+          logs+=("$RUNNER_TEMP/scan-gitleaks.log")
+
           git ls-files -z -- ':(glob)**/package-lock.json' | mapfile -d '' -t lockfiles
+          idx=0
           for lockfile in "${lockfiles[@]}"; do
             if [[ "/$lockfile" == */node_modules/* ]]; then
               continue
             fi
             directory="$(dirname -- "$lockfile")"
-            printf 'npm audit in %q\n' "$directory"
-            (cd -- "$directory" && npm audit --audit-level=critical)
+            log="$RUNNER_TEMP/scan-audit-$idx.log"
+            idx=$((idx + 1))
+            (
+              printf 'npm audit in %q\n' "$directory"
+              cd -- "$directory" && npm audit --audit-level=critical
+            ) >"$log" 2>&1 &
+            pids+=("$!")
+            labels+=("npm audit ($directory)")
+            logs+=("$log")
           done
+
+          status=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[i]}"; then
+              status=1
+            fi
+            echo "::group::${labels[i]}"
+            cat "${logs[i]}"
+            echo "::endgroup::"
+          done
+          exit "$status"
 
   deploy:
     name: Deploy
@@ -168,6 +204,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
       # Builds run before sign-in, so no build can reach Google credentials, and the credentials file never lands in a build context.
       - name: Build images
         run: |
@@ -175,14 +214,43 @@ jobs:
           workspace="$(realpath -e -- "$GITHUB_WORKSPACE")"
           jq --raw-output0 '.build_args[]' <<<"$PLAN" | mapfile -d '' -t build_args
           jq --raw-output0 '.images | to_entries[] | .key, .value' <<<"$PLAN" | mapfile -d '' -t images
+
+          pids=()
+          keys=()
           for ((i = 0; i < ${#images[@]}; i += 2)); do
             key="${images[i]}"
             if ! dockerfile="$(realpath -e -- "${images[i + 1]}")" || [[ "$dockerfile" != "$workspace"/* || ! -f "$dockerfile" ]]; then
               echo "::error::The $key image needs a Dockerfile at ${images[i + 1]} in the repo"
               exit 1
             fi
-            docker build --pull --file="$dockerfile" "${build_args[@]/#/--build-arg=}" --tag="$REGISTRY/$key:$TAG" .
+            keys+=("$key")
+            (
+              cache_args=(
+                --cache-from="type=gha,scope=deploy-${ENVIRONMENT}-${key}"
+                --cache-to="type=gha,mode=max,scope=deploy-${ENVIRONMENT}-${key}"
+              )
+              if [[ "$ENVIRONMENT" == "production" ]]; then
+                cache_args+=(--cache-from="type=gha,scope=deploy-staging-${key}")
+              fi
+              docker buildx build --pull --provenance=false --load \
+                --file="$dockerfile" \
+                "${build_args[@]/#/--build-arg=}" \
+                "${cache_args[@]}" \
+                --tag="$REGISTRY/$key:$TAG" .
+            ) >"$RUNNER_TEMP/build-$key.log" 2>&1 &
+            pids+=("$!")
           done
+
+          status=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[i]}"; then
+              status=1
+            fi
+            echo "::group::Build ${keys[i]}"
+            cat "$RUNNER_TEMP/build-${keys[i]}.log"
+            echo "::endgroup::"
+          done
+          exit "$status"
 
       - name: Download verified staging release evidence
         if: inputs.staging_release_evidence && env.ENVIRONMENT == 'staging'
@@ -204,64 +272,103 @@ jobs:
           shopt -s lastpipe
           gcloud auth configure-docker "${REGISTRY%%/*}" --quiet
           jq --raw-output0 '.images | keys[]' <<<"$PLAN" | mapfile -d '' -t keys
-          echo '{}' > "$RUNNER_TEMP/release.json"
+
+          base_config="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
+          pids=()
           for key in "${keys[@]}"; do
-            image="$REGISTRY/$key"
-            gcloud artifacts docker images list "$image" --include-tags --format=json > "$RUNNER_TEMP/versions.json"
-            docker push --quiet "$image:$TAG"
-            docker image inspect --format='{{json .RepoDigests}}' "$image:$TAG" \
-              | jq --raw-output --arg prefix "$image@" 'map(select(startswith($prefix)) | ltrimstr($prefix)) | if length == 1 then .[0] else error("expected one pushed digest") end' \
-              | read -r digest
-            jq --arg key "$key" --arg digest "$digest" --arg environment "$ENVIRONMENT" --arg tag "$TAG" --slurpfile versions "$RUNNER_TEMP/versions.json" '
-              ($versions[0] | map(select(any(.tags[]; . == $environment))) | first) as $current
-              | .[$key] = {
-                  digest: $digest,
-                  current: $current.version,
-                  shift: ($current != null and all($current.tags[]; . != $tag))
-                }
-            ' "$RUNNER_TEMP/release.json" > "$RUNNER_TEMP/release.next.json"
-            mv "$RUNNER_TEMP/release.next.json" "$RUNNER_TEMP/release.json"
+            (
+              cfg="$RUNNER_TEMP/gcloud-push-$key"
+              cp -R "$base_config" "$cfg"
+              image="$REGISTRY/$key"
+
+              CLOUDSDK_CONFIG="$cfg" gcloud artifacts docker images list "$image" --include-tags --format=json >"$RUNNER_TEMP/versions-$key.json" &
+              p_list=$!
+              docker push --quiet "$image:$TAG" &
+              p_push=$!
+
+              wait "$p_list"
+              wait "$p_push"
+
+              docker image inspect --format='{{json .RepoDigests}}' "$image:$TAG" \
+                | jq --raw-output --arg prefix "$image@" 'map(select(startswith($prefix)) | ltrimstr($prefix)) | if length == 1 then .[0] else error("expected one pushed digest") end' \
+                | read -r digest
+              jq -n --arg key "$key" --arg digest "$digest" --arg environment "$ENVIRONMENT" --arg tag "$TAG" --slurpfile versions "$RUNNER_TEMP/versions-$key.json" '
+                ($versions[0] | map(select(any(.tags[]; . == $environment))) | first) as $current
+                | {
+                    ($key): {
+                      digest: $digest,
+                      current: $current.version,
+                      shift: ($current != null and all($current.tags[]; . != $tag))
+                    }
+                  }
+              ' >"$RUNNER_TEMP/release-$key.json"
+            ) >"$RUNNER_TEMP/push-$key.log" 2>&1 &
+            pids+=("$!")
           done
 
-      - name: Attach staging release evidence to the pushed app digest
-        if: inputs.staging_release_evidence && env.ENVIRONMENT == 'staging'
-        run: |
-          evidence="$RUNNER_TEMP/staging-release-evidence/staging-release-evidence.json"
-          digest="$(jq -er '.app.digest | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/release.json")"
-          jq -e --arg sha "$GITHUB_SHA" '.sourceSha == $sha' "$evidence" >/dev/null
-          size="$(wc -c < "$evidence")"
-          if (( size > 2010000 )); then
-            echo '::error::Staging release evidence exceeds the publication limit.'
-            exit 1
+          status=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[i]}"; then
+              status=1
+            fi
+            cat "$RUNNER_TEMP/push-${keys[i]}.log"
+          done
+          if (( status != 0 )); then
+            exit "$status"
           fi
-          repository="${REGISTRY##*/}"
-          parent="projects/$PROJECT/locations/$REGION/repositories/$repository"
-          name="release-evidence-${digest:7:44}"
-          target="$parent/packages/app/versions/$digest"
-          file="$parent/files/sha256:$(sha256sum "$evidence" | cut -d ' ' -f 1)"
-          where=(--project="$PROJECT" --location="$REGION" --repository="$repository")
-          gcloud artifacts attachments list "${where[@]}" --target="$target" --format=json > "$RUNNER_TEMP/attachments.json"
-          if ! jq -e --arg name "$parent/attachments/$name" 'any(.[]; .name == $name)' "$RUNNER_TEMP/attachments.json" >/dev/null; then
-            gcloud artifacts attachments create "$name" "${where[@]}" --target="$target" --attachment-namespace=staging \
-              --attachment-type=release-evidence --files="$evidence" --quiet >/dev/null
-          fi
-          gcloud artifacts attachments describe "$name" "${where[@]}" --format=json | jq -e \
-            --arg name "$parent/attachments/$name" --arg target "$target" --arg file "$file" \
-            '.name == $name and .target == $target and .attachmentNamespace == "staging" and .type == "release-evidence" and .files == [$file]' >/dev/null
+          jq --slurp 'add // {}' "$RUNNER_TEMP"/release-*.json >"$RUNNER_TEMP/release.json"
 
-      - name: Deploy services without traffic
+      - name: Deploy services, update jobs, and attach staging evidence
+        env:
+          ATTACH_EVIDENCE: ${{ inputs.staging_release_evidence && env.ENVIRONMENT == 'staging' }}
         run: |
           shopt -s lastpipe
+          base_config="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
           digest="$(jq --raw-output '.app.digest' "$RUNNER_TEMP/release.json")"
+
+          pids=()
+          logs=()
+
+          if [[ "$ATTACH_EVIDENCE" == "true" ]]; then
+            (
+              cfg="$RUNNER_TEMP/gcloud-evidence"
+              cp -R "$base_config" "$cfg"
+              evidence="$RUNNER_TEMP/staging-release-evidence/staging-release-evidence.json"
+              jq --exit-status 'select(test("^sha256:[a-f0-9]{64}$"))' <<<"$digest" >/dev/null
+              jq -e --arg sha "$GITHUB_SHA" '.sourceSha == $sha' "$evidence" >/dev/null
+              size="$(wc -c < "$evidence")"
+              if (( size > 2010000 )); then
+                echo '::error::Staging release evidence exceeds the publication limit.'
+                exit 1
+              fi
+              repository="${REGISTRY##*/}"
+              parent="projects/$PROJECT/locations/$REGION/repositories/$repository"
+              name="release-evidence-${digest:7:44}"
+              target="$parent/packages/app/versions/$digest"
+              file="$parent/files/sha256:$(sha256sum "$evidence" | cut -d ' ' -f 1)"
+              where=(--project="$PROJECT" --location="$REGION" --repository="$repository")
+              CLOUDSDK_CONFIG="$cfg" gcloud artifacts attachments list "${where[@]}" --target="$target" --format=json >"$RUNNER_TEMP/attachments.json"
+              if ! jq -e --arg name "$parent/attachments/$name" 'any(.[]; .name == $name)' "$RUNNER_TEMP/attachments.json" >/dev/null; then
+                CLOUDSDK_CONFIG="$cfg" gcloud artifacts attachments create "$name" "${where[@]}" --target="$target" --attachment-namespace=staging \
+                  --attachment-type=release-evidence --files="$evidence" --quiet >/dev/null
+              fi
+              CLOUDSDK_CONFIG="$cfg" gcloud artifacts attachments describe "$name" "${where[@]}" --format=json | jq -e \
+                --arg name "$parent/attachments/$name" --arg target "$target" --arg file "$file" \
+                '.name == $name and .target == $target and .attachmentNamespace == "staging" and .type == "release-evidence" and .files == [$file]' >/dev/null
+            ) >"$RUNNER_TEMP/prep-evidence.log" 2>&1 &
+            pids+=("$!")
+            logs+=("$RUNNER_TEMP/prep-evidence.log")
+          fi
+
           count="$(jq '.services | length' <<<"$PLAN")"
           for ((i = 0; i < count; i++)); do
             jq --raw-output0 --argjson i "$i" '.services[$i] | .name, .service_account, .cloudsql // "", .health // ""' <<<"$PLAN" \
               | mapfile -d '' -t service
-            jq --argjson i "$i" '.services[$i].env' <<<"$PLAN" > "$RUNNER_TEMP/env.json"
+            jq --argjson i "$i" '.services[$i].env' <<<"$PLAN" >"$RUNNER_TEMP/env-$i.json"
             flags=(
               --image="$REGISTRY/app@$digest"
               --service-account="${service[1]}"
-              --env-vars-file="$RUNNER_TEMP/env.json"
+              --env-vars-file="$RUNNER_TEMP/env-$i.json"
               --no-traffic
             )
             if [[ -n "${service[2]}" ]]; then
@@ -270,58 +377,122 @@ jobs:
               flags+=(--clear-cloudsql-instances)
             fi
             if [[ -n "${service[3]}" ]]; then
-              flags+=(--startup-probe="httpGet.path=${service[3]},periodSeconds=10,timeoutSeconds=5,failureThreshold=24")
+              flags+=(--startup-probe="httpGet.path=${service[3]},periodSeconds=2,timeoutSeconds=2,failureThreshold=60")
             else
               flags+=(--startup-probe=)
             fi
-            gcloud run deploy "${service[0]}" "${flags[@]}" --region="$REGION" --project="$PROJECT" --quiet
+            svc_name="${service[0]}"
+            (
+              cfg="$RUNNER_TEMP/gcloud-svc-$i"
+              cp -R "$base_config" "$cfg"
+              CLOUDSDK_CONFIG="$cfg" gcloud run deploy "$svc_name" "${flags[@]}" --region="$REGION" --project="$PROJECT" --quiet
+            ) >"$RUNNER_TEMP/prep-svc-$i.log" 2>&1 &
+            pids+=("$!")
+            logs+=("$RUNNER_TEMP/prep-svc-$i.log")
           done
 
-      # gcloud splits a list on the delimiter between the leading carets, and Plan makes sure no word holds a control character.
-      # An empty list resets the field to the image's own.
-      - name: Update jobs
-        run: |
-          shopt -s lastpipe
+          # gcloud splits a list on the delimiter between the leading carets, and Plan makes sure no word holds a control character.
+          # An empty list resets the field to the image's own.
           jq --raw-output0 --slurpfile release "$RUNNER_TEMP/release.json" '
             def list: if . == null or . == [] then "" else "^\u001f^" + join("\u001f") end;
             .jobs[] | .name, "\(.image)@\($release[0][.image].digest)", (.command | list), (.args | list)
           ' <<<"$PLAN" | mapfile -d '' -t jobs
           for ((i = 0; i < ${#jobs[@]}; i += 4)); do
-            gcloud run jobs update "${jobs[i]}" --image="$REGISTRY/${jobs[i + 1]}" --command="${jobs[i + 2]}" --args="${jobs[i + 3]}" \
-              --region="$REGION" --project="$PROJECT" --quiet
+            job_name="${jobs[i]}"
+            job_image="${jobs[i + 1]}"
+            job_cmd="${jobs[i + 2]}"
+            job_args="${jobs[i + 3]}"
+            (
+              cfg="$RUNNER_TEMP/gcloud-job-$i"
+              cp -R "$base_config" "$cfg"
+              CLOUDSDK_CONFIG="$cfg" gcloud run jobs update "$job_name" --image="$REGISTRY/$job_image" --command="$job_cmd" --args="$job_args" \
+                --region="$REGION" --project="$PROJECT" --quiet
+            ) >"$RUNNER_TEMP/prep-job-$i.log" 2>&1 &
+            pids+=("$!")
+            logs+=("$RUNNER_TEMP/prep-job-$i.log")
           done
+
+          status=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[i]}"; then
+              status=1
+            fi
+            cat "${logs[i]}"
+          done
+          exit "$status"
 
       - name: Move traffic
         run: |
           shopt -s lastpipe
+          base_config="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
           jq --raw-output0 '.services[].name' <<<"$PLAN" | mapfile -d '' -t services
-          for name in "${services[@]}"; do
-            gcloud run services update-traffic "$name" --to-latest --region="$REGION" --project="$PROJECT" --quiet
+          pids=()
+          logs=()
+          for i in "${!services[@]}"; do
+            name="${services[i]}"
+            (
+              cfg="$RUNNER_TEMP/gcloud-traffic-$i"
+              cp -R "$base_config" "$cfg"
+              CLOUDSDK_CONFIG="$cfg" gcloud run services update-traffic "$name" --to-latest --region="$REGION" --project="$PROJECT" --quiet
+            ) >"$RUNNER_TEMP/traffic-$i.log" 2>&1 &
+            pids+=("$!")
+            logs+=("$RUNNER_TEMP/traffic-$i.log")
           done
+
+          status=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[i]}"; then
+              status=1
+            fi
+            cat "${logs[i]}"
+          done
+          exit "$status"
 
       # `gcloud artifacts docker tags add` moves a tag by deleting it and making it again, and the deploy identity can only update one.
       - name: Tag the release
         run: |
           shopt -s lastpipe
+          base_config="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
           IFS=/ read -r host project repository <<<"$REGISTRY"
-          point() {
-            local where=(--project="$project" --location="${host%-docker.pkg.dev}" --repository="$repository" --package="$1")
-            local tags
-            tags="$(gcloud artifacts tags list "${where[@]}" --format='value(name.basename())')"
-            if grep --quiet --line-regexp --fixed-strings -- "$3" <<<"$tags"; then
-              gcloud artifacts tags update "$3" "${where[@]}" --version="$2" --quiet
-            else
-              gcloud artifacts tags create "$3" "${where[@]}" --version="$2" --quiet
+          jq --raw-output0 'keys[]' "$RUNNER_TEMP/release.json" | mapfile -d '' -t keys
+
+          pids=()
+          logs=()
+          for key in "${keys[@]}"; do
+            (
+              cfg="$RUNNER_TEMP/gcloud-tag-$key"
+              cp -R "$base_config" "$cfg"
+              where=(--project="$project" --location="${host%-docker.pkg.dev}" --repository="$repository" --package="$key")
+              tags="$(CLOUDSDK_CONFIG="$cfg" gcloud artifacts tags list "${where[@]}" --format='value(name.basename())')"
+              point() {
+                if grep --quiet --line-regexp --fixed-strings -- "$1" <<<"$tags"; then
+                  CLOUDSDK_CONFIG="$cfg" gcloud artifacts tags update "$1" "${where[@]}" --version="$2" --quiet
+                else
+                  CLOUDSDK_CONFIG="$cfg" gcloud artifacts tags create "$1" "${where[@]}" --version="$2" --quiet
+                fi
+              }
+              jq --raw-output0 --arg key "$key" '.[$key] | .digest, (.current // ""), (.shift | tostring)' "$RUNNER_TEMP/release.json" \
+                | mapfile -d '' -t info
+              digest="${info[0]}"
+              current="${info[1]}"
+              shift="${info[2]}"
+              if [[ "$shift" == "true" ]]; then
+                point "$ENVIRONMENT-previous" "$current"
+              fi
+              point "$ENVIRONMENT" "$digest"
+            ) >"$RUNNER_TEMP/tag-$key.log" 2>&1 &
+            pids+=("$!")
+            logs+=("$RUNNER_TEMP/tag-$key.log")
+          done
+
+          status=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[i]}"; then
+              status=1
             fi
-          }
-          jq --raw-output0 'to_entries[] | select(.value.shift) | .key, .value.current' "$RUNNER_TEMP/release.json" | mapfile -d '' -t previous
-          for ((i = 0; i < ${#previous[@]}; i += 2)); do
-            point "${previous[i]}" "${previous[i + 1]}" "$ENVIRONMENT-previous"
+            cat "${logs[i]}"
           done
-          jq --raw-output0 'to_entries[] | .key, .value.digest' "$RUNNER_TEMP/release.json" | mapfile -d '' -t current
-          for ((i = 0; i < ${#current[@]}; i += 2)); do
-            point "${current[i]}" "${current[i + 1]}" "$ENVIRONMENT"
-          done
+          exit "$status"
 
       - name: Summarize
         run: |
