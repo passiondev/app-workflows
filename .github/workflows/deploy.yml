@@ -16,9 +16,9 @@ on:
         type: boolean
         default: false
       build_backend:
-        description: Where to build and push container images ('github' for Buildx on the runner with GHA cache, or 'cloudbuild' for regional GCP Cloud Build).
+        description: Where to build and push container images ('cloudbuild' for regional GCP Cloud Build [default], or 'github' for Buildx on the runner with GHA cache).
         type: string
-        default: github
+        default: cloudbuild
       runs_on:
         description: Runner label for the deploy job (defaults to ubuntu-24.04; private repos may pass self-hosted when the GCP Spot runner is enabled).
         type: string
