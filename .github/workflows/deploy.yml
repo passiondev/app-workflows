@@ -11,6 +11,18 @@ on:
         description: Attach the caller's verified staging-release-evidence.json to the staging app image before moving traffic.
         type: boolean
         default: false
+      skip_scan:
+        description: Skip the built-in gitleaks and npm audit scan (use only when the caller's CI job already ran equivalent checks on this commit).
+        type: boolean
+        default: false
+      build_backend:
+        description: Where to build and push container images ('github' for Buildx on the runner with GHA cache, or 'cloudbuild' for regional GCP Cloud Build).
+        type: string
+        default: github
+      runs_on:
+        description: Runner label for the deploy job (defaults to ubuntu-24.04; private repos may pass self-hosted when the GCP Spot runner is enabled).
+        type: string
+        default: ubuntu-24.04
 
 permissions: {}
 
@@ -19,25 +31,37 @@ defaults:
     shell: bash
 
 jobs:
-  plan:
-    name: Plan
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
-    outputs:
-      plan: ${{ steps.plan.outputs.plan }}
+  # Plan, Scan, and GitHub-hosted Docker builds all execute before Sign in to Google Cloud,
+  # preserving the credential isolation boundary while eliminating 2 extra runner VMs (2 min rounding tax) per deploy.
+  deploy:
+    name: Deploy
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CLOUDSDK_CORE_DISABLE_PROMPTS: "1"
+      CLOUDSDK_CORE_SHOULD_PROMPT_TO_ENABLE_API: "false"
     steps:
       - name: Check PLATFORM
         id: plan
         env:
           PLATFORM: ${{ inputs.platform }}
+          BUILD_BACKEND: ${{ inputs.build_backend }}
         run: |
-          plan="$(jq --raw-input --slurp --compact-output --ascii-output --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" '
+          if [[ "$BUILD_BACKEND" != "github" && "$BUILD_BACKEND" != "cloudbuild" ]]; then
+            echo "::error::build_backend must be 'github' or 'cloudbuild'"
+            exit 1
+          fi
+
+          jq --raw-input --slurp --compact-output --ascii-output --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" '
             def matches($re): type == "string" and test("\\A(?:" + $re + ")\\z");
             def key: "[a-z][a-z0-9]*(?:-[a-z0-9]+)*";
             def resource: "[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?";
             def project: "[a-z][a-z0-9-]{4,28}[a-z0-9]";
             def region: "[a-z]+-[a-z]+[0-9]+";
+            def bucket: "[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]";
             def account: "[a-z][a-z0-9-]{4,28}[a-z0-9]@" + project + "\\.iam\\.gserviceaccount\\.com";
             def string_map($re): type == "object" and all(to_entries[]; (.key | matches($re)) and (.value | type == "string"));
             def dockerfiles: type == "object" and all(to_entries[]; (.key | matches(key)) and (.value | matches("[A-Za-z0-9_-][A-Za-z0-9._/-]*") and (contains("..") | not)));
@@ -46,17 +70,19 @@ jobs:
             def fail: map("::error::\(.)\n") | add | halt_error(1);
 
             def problems:
+              check("app"; if has("app") and .app != null then .app | matches(resource) else true end),
               check("project"; .project | matches(project)),
               check("region"; .region | matches(region)),
               check("workload_identity_provider"; .workload_identity_provider | matches("projects/[0-9]{1,20}/locations/global/workloadIdentityPools/[a-z0-9-]{4,32}/providers/[a-z0-9-]{4,32}")),
               check("service_account"; .service_account | matches(account)),
               check("registry"; .registry | matches(region + "-docker\\.pkg\\.dev/" + project + "/" + resource)),
+              check("cloudbuild_bucket"; if has("cloudbuild_bucket") and .cloudbuild_bucket != null then .cloudbuild_bucket | matches(bucket) else true end),
               check("images"; .images | dockerfiles and has("app")),
               check("staging_images"; .images as $images | if has("staging_images") then .staging_images | dockerfiles
                 and all(keys[]; . as $key | ($images | objects | has($key) | not)) else true end),
               check("staging_branch"; .staging_branch | . == null or (matches("[A-Za-z0-9._/-]{1,100}") and . != "main")),
               check("build_args"; .build_args | type == "object" and all(to_entries[]; (.key == "production" or .key == "staging") and (.value | string_map("[A-Za-z_][A-Za-z0-9_]*") and (has("APP_VERSION") or has("APP_ENV") | not)))),
-              check("services"; .services | type == "object" and length > 0),
+              check("services"; .services | type == "object"),
               (.services | objects | to_entries[] | .key as $key | .value
                 | if $key | matches(key) | not then "PLATFORM.services has an invalid key"
                   elif type != "object" then "PLATFORM.services.\($key) is invalid"
@@ -89,44 +115,53 @@ jobs:
                else null end) as $environment
             | if $environment != null then . else ["Only main deploys to production, and only the staging branch to staging"] | fail end
             | [.services[] | select(.environment == $environment) | {name, service_account, env, cloudsql, health, url}] as $services
-            | if $services != [] then . else ["PLATFORM has no \($environment) service"] | fail end
+            | (if $environment == "production" then [.jobs[] | {name, image, command, args}] else [] end) as $jobs
+            | if ($services != [] or $jobs != []) then . else ["PLATFORM has no \($environment) service or job"] | fail end
             | if $sha | matches("[0-9a-f]{40}(?:[0-9a-f]{24})?") then . else ["GITHUB_SHA is not a commit hash"] | fail end
             | {
+                app: (.app // (.registry | split("/") | last)),
                 environment: $environment,
                 project,
                 region,
                 registry,
+                cloudbuild_bucket: (.cloudbuild_bucket // "\(.project)-cloudbuild-source"),
                 workload_identity_provider,
                 service_account,
                 tag: "\($sha)-\($environment)",
                 build_args: [(.build_args[$environment] // {} | to_entries[] | "\(.key)=\(.value)"), "APP_VERSION=\($sha)", "APP_ENV=\($environment)"],
                 images: (if $environment == "production" then .images else {app: .images.app} + (.staging_images // {}) end),
                 services: $services,
-                jobs: (if $environment == "production" then [.jobs[] | {name, image, command, args}] else [] end)
+                jobs: $jobs
               }
-          ' <<<"$PLATFORM")"
-          echo "plan=$plan" >> "$GITHUB_OUTPUT"
+          ' <<<"$PLATFORM" >"$RUNNER_TEMP/plan.json"
 
-  scan:
-    name: Scan
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
+          jq --raw-output '
+            "app=\(.app)",
+            "environment=\(.environment)",
+            "project=\(.project)",
+            "region=\(.region)",
+            "registry=\(.registry)",
+            "cloudbuild_bucket=\(.cloudbuild_bucket)",
+            "workload_identity_provider=\(.workload_identity_provider)",
+            "service_account=\(.service_account)",
+            "tag=\(.tag)"
+          ' "$RUNNER_TEMP/plan.json" >> "$GITHUB_OUTPUT"
+
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ inputs.skip_scan && 1 || 0 }}
           persist-credentials: false
 
       - name: Cache gitleaks
+        if: ${{ !inputs.skip_scan }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitleaks
           key: gitleaks-${{ runner.os }}-8.30.1
 
       - name: Scan secrets and audit npm dependencies
+        if: ${{ !inputs.skip_scan }}
         env:
           GITLEAKS_VERSION: 8.30.1
           GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
@@ -181,36 +216,28 @@ jobs:
           done
           exit "$status"
 
-  deploy:
-    name: Deploy
-    needs: [plan, scan]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      PLAN: ${{ needs.plan.outputs.plan }}
-      ENVIRONMENT: ${{ fromJSON(needs.plan.outputs.plan).environment }}
-      PROJECT: ${{ fromJSON(needs.plan.outputs.plan).project }}
-      REGION: ${{ fromJSON(needs.plan.outputs.plan).region }}
-      REGISTRY: ${{ fromJSON(needs.plan.outputs.plan).registry }}
-      TAG: ${{ fromJSON(needs.plan.outputs.plan).tag }}
-      CLOUDSDK_CORE_DISABLE_PROMPTS: "1"
-      CLOUDSDK_CORE_SHOULD_PROMPT_TO_ENABLE_API: "false"
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      # Exposes ACTIONS_RUNTIME_TOKEN / ACTIONS_RESULTS_URL so parallel `docker buildx build --cache-from=type=gha` works in bash.
+      - name: Expose GitHub Runtime for Buildx cache
+        if: ${{ inputs.build_backend == 'github' && runner.environment != 'self-hosted' }}
+        uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4.1.0
 
-      # Builds run before sign-in, so no build can reach Google credentials, and the credentials file never lands in a build context.
-      - name: Build images
+      - name: Set up Docker Buildx
+        if: ${{ inputs.build_backend == 'github' && runner.environment != 'self-hosted' }}
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # GitHub-hosted builds run before sign-in, so no build can reach Google credentials and creds never land in a build context.
+      - name: Build images (GitHub)
+        if: ${{ inputs.build_backend == 'github' }}
+        env:
+          ENVIRONMENT: ${{ steps.plan.outputs.environment }}
+          REGISTRY: ${{ steps.plan.outputs.registry }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           shopt -s lastpipe
           workspace="$(realpath -e -- "$GITHUB_WORKSPACE")"
-          jq --raw-output0 '.build_args[]' <<<"$PLAN" | mapfile -d '' -t build_args
-          jq --raw-output0 '.images | to_entries[] | .key, .value' <<<"$PLAN" | mapfile -d '' -t images
+          jq --raw-output0 '.build_args[]' "$RUNNER_TEMP/plan.json" | mapfile -d '' -t build_args
+          jq --raw-output0 '.images | to_entries[] | .key, .value' "$RUNNER_TEMP/plan.json" | mapfile -d '' -t images
 
           pids=()
           keys=()
@@ -221,7 +248,25 @@ jobs:
               exit 1
             fi
             keys+=("$key")
-            docker build --pull --file="$dockerfile" "${build_args[@]/#/--build-arg=}" --tag="$REGISTRY/$key:$TAG" . >"$RUNNER_TEMP/build-$key.log" 2>&1 &
+            (
+              if [[ "$RUNNER_ENVIRONMENT" == "self-hosted" ]]; then
+                # Self-hosted runner already maintains warm local SSD BuildKit layer cache.
+                DOCKER_BUILDKIT=1 docker build --pull --file="$dockerfile" "${build_args[@]/#/--build-arg=}" --tag="$REGISTRY/$key:$TAG" .
+              else
+                cache_args=(
+                  --cache-from="type=gha,scope=deploy-${ENVIRONMENT}-${key}"
+                  --cache-to="type=gha,mode=max,scope=deploy-${ENVIRONMENT}-${key}"
+                )
+                if [[ "$ENVIRONMENT" == "production" ]]; then
+                  cache_args+=(--cache-from="type=gha,scope=deploy-staging-${key}")
+                fi
+                docker buildx build --pull --provenance=false --load \
+                  --file="$dockerfile" \
+                  "${build_args[@]/#/--build-arg=}" \
+                  "${cache_args[@]}" \
+                  --tag="$REGISTRY/$key:$TAG" .
+              fi
+            ) >"$RUNNER_TEMP/build-$key.log" 2>&1 &
             pids+=("$!")
           done
 
@@ -237,7 +282,7 @@ jobs:
           exit "$status"
 
       - name: Download verified staging release evidence
-        if: inputs.staging_release_evidence && env.ENVIRONMENT == 'staging'
+        if: ${{ inputs.staging_release_evidence && steps.plan.outputs.environment == 'staging' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: staging-release-evidence
@@ -246,16 +291,21 @@ jobs:
       - name: Sign in to Google Cloud
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
-          workload_identity_provider: ${{ fromJSON(needs.plan.outputs.plan).workload_identity_provider }}
-          service_account: ${{ fromJSON(needs.plan.outputs.plan).service_account }}
+          workload_identity_provider: ${{ steps.plan.outputs.workload_identity_provider }}
+          service_account: ${{ steps.plan.outputs.service_account }}
 
       # Records each image's new digest, the digest the environment ran before, and whether that one becomes the previous release.
       # It doesn't when it was built from this same commit, so a rerun keeps the release before it.
-      - name: Push images
+      - name: Push images (GitHub)
+        if: ${{ inputs.build_backend == 'github' }}
+        env:
+          ENVIRONMENT: ${{ steps.plan.outputs.environment }}
+          REGISTRY: ${{ steps.plan.outputs.registry }}
+          TAG: ${{ steps.plan.outputs.tag }}
         run: |
           shopt -s lastpipe
           gcloud auth configure-docker "${REGISTRY%%/*}" --quiet
-          jq --raw-output0 '.images | keys[]' <<<"$PLAN" | mapfile -d '' -t keys
+          jq --raw-output0 '.images | keys[]' "$RUNNER_TEMP/plan.json" | mapfile -d '' -t keys
 
           base_config="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
           pids=()
@@ -302,9 +352,137 @@ jobs:
           fi
           jq --slurp 'add // {}' "$RUNNER_TEMP"/release-*.json >"$RUNNER_TEMP/release.json"
 
+      # Regional Cloud Build runs right next to Artifact Registry in us-east1 (2,500 free build-min/mo, $0.003/min after)
+      # using the app's own scoped deploy service account so builds keep strict per-app blast radius.
+      - name: Build and push images (Cloud Build)
+        if: ${{ inputs.build_backend == 'cloudbuild' }}
+        env:
+          APP_NAME: ${{ steps.plan.outputs.app }}
+          ENVIRONMENT: ${{ steps.plan.outputs.environment }}
+          PROJECT: ${{ steps.plan.outputs.project }}
+          REGION: ${{ steps.plan.outputs.region }}
+          REGISTRY: ${{ steps.plan.outputs.registry }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          CLOUDBUILD_BUCKET: ${{ steps.plan.outputs.cloudbuild_bucket }}
+          SERVICE_ACCOUNT: ${{ steps.plan.outputs.service_account }}
+        run: |
+          shopt -s lastpipe
+          workspace="$(realpath -e -- "$GITHUB_WORKSPACE")"
+          jq --raw-output0 '.images | to_entries[] | .key, .value' "$RUNNER_TEMP/plan.json" | mapfile -d '' -t images
+
+          keys=()
+          for ((i = 0; i < ${#images[@]}; i += 2)); do
+            key="${images[i]}"
+            if ! dockerfile="$(realpath -e -- "${images[i + 1]}")" || [[ "$dockerfile" != "$workspace"/* || ! -f "$dockerfile" ]]; then
+              echo "::error::The $key image needs a Dockerfile at ${images[i + 1]} in the repo"
+              exit 1
+            fi
+            keys+=("$key")
+          done
+
+          # Snapshot current release tags before Cloud Build pushes new digests.
+          base_config="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
+          pids=()
+          for key in "${keys[@]}"; do
+            (
+              cfg="$RUNNER_TEMP/gcloud-list-$key"
+              cp -R "$base_config" "$cfg"
+              CLOUDSDK_CONFIG="$cfg" gcloud artifacts docker images list "$REGISTRY/$key" --include-tags --format=json >"$RUNNER_TEMP/versions-$key.json"
+            ) >"$RUNNER_TEMP/list-$key.log" 2>&1 &
+            pids+=("$!")
+          done
+
+          status=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[i]}"; then
+              status=1
+            fi
+            cat "$RUNNER_TEMP/list-${keys[i]}.log"
+          done
+          if (( status != 0 )); then
+            exit "$status"
+          fi
+
+          # Generate a JSON Cloud Build config via jq (zero shell interpolation of untrusted values).
+          jq --arg sa "projects/$PROJECT/serviceAccounts/$SERVICE_ACCOUNT" '
+            . as $p
+            | {
+                serviceAccount: $sa,
+                options: {
+                  logging: "CLOUD_LOGGING_ONLY"
+                },
+                steps: [
+                  $p.images | to_entries[] | . as $img | {
+                    id: "build-push-\($img.key)",
+                    name: "gcr.io/cloud-builders/docker",
+                    waitFor: ["-"],
+                    env: ["DOCKER_BUILDKIT=1"],
+                    entrypoint: "bash",
+                    args: ([
+                      "-euo", "pipefail", "-c",
+                      "image=\"$1\"; tag=\"$2\"; env_name=\"$3\"; dockerfile=\"$4\"; shift 4; cache_ref=\"${image}:buildcache\"; env_ref=\"${image}:${env_name}\"; docker pull --quiet \"$cache_ref\" || docker pull --quiet \"$env_ref\" || true; build_args=(); for a in \"$@\"; do build_args+=(--build-arg \"$a\"); done; docker build --pull --build-arg BUILDKIT_INLINE_CACHE=1 --cache-from \"$cache_ref\" --cache-from \"$env_ref\" --file=\"$dockerfile\" \"${build_args[@]}\" --tag=\"${image}:${tag}\" --tag=\"$cache_ref\" .; docker push --quiet \"${image}:${tag}\"; docker push --quiet \"$cache_ref\"",
+                      "--",
+                      "\($p.registry)/\($img.key)",
+                      $p.tag,
+                      $p.environment,
+                      $img.value
+                    ] + $p.build_args)
+                  }
+                ]
+              }
+          ' "$RUNNER_TEMP/plan.json" >"$RUNNER_TEMP/cloudbuild.json"
+
+          gcloud builds submit . \
+            --project="$PROJECT" \
+            --region="$REGION" \
+            --config="$RUNNER_TEMP/cloudbuild.json" \
+            --gcs-source-staging-dir="gs://${CLOUDBUILD_BUCKET}/source/${APP_NAME}" \
+            --quiet
+
+          # Resolve the exact pushed digest for every image and emit the shared release.json format.
+          pids=()
+          for key in "${keys[@]}"; do
+            (
+              cfg="$RUNNER_TEMP/gcloud-digest-$key"
+              cp -R "$base_config" "$cfg"
+              digest="$(CLOUDSDK_CONFIG="$cfg" gcloud artifacts docker images describe "$REGISTRY/$key:$TAG" --project="$PROJECT" --format='value(image_summary.digest)')"
+              if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+                echo "::error::Expected a sha256 digest for $REGISTRY/$key:$TAG, got '$digest'"
+                exit 1
+              fi
+              jq -n --arg key "$key" --arg digest "$digest" --arg environment "$ENVIRONMENT" --arg tag "$TAG" --slurpfile versions "$RUNNER_TEMP/versions-$key.json" '
+                ($versions[0] | map(select(any(.tags[]; . == $environment))) | first) as $current
+                | {
+                    ($key): {
+                      digest: $digest,
+                      current: $current.version,
+                      shift: ($current != null and all($current.tags[]; . != $tag))
+                    }
+                  }
+              ' >"$RUNNER_TEMP/release-$key.json"
+            ) >"$RUNNER_TEMP/digest-$key.log" 2>&1 &
+            pids+=("$!")
+          done
+
+          status=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[i]}"; then
+              status=1
+            fi
+            cat "$RUNNER_TEMP/digest-${keys[i]}.log"
+          done
+          if (( status != 0 )); then
+            exit "$status"
+          fi
+          jq --slurp 'add // {}' "$RUNNER_TEMP"/release-*.json >"$RUNNER_TEMP/release.json"
+
       - name: Deploy services, update jobs, and attach staging evidence
         env:
-          ATTACH_EVIDENCE: ${{ inputs.staging_release_evidence && env.ENVIRONMENT == 'staging' }}
+          ENVIRONMENT: ${{ steps.plan.outputs.environment }}
+          PROJECT: ${{ steps.plan.outputs.project }}
+          REGION: ${{ steps.plan.outputs.region }}
+          REGISTRY: ${{ steps.plan.outputs.registry }}
+          ATTACH_EVIDENCE: ${{ inputs.staging_release_evidence && steps.plan.outputs.environment == 'staging' }}
         run: |
           shopt -s lastpipe
           base_config="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
@@ -344,11 +522,11 @@ jobs:
             logs+=("$RUNNER_TEMP/prep-evidence.log")
           fi
 
-          count="$(jq '.services | length' <<<"$PLAN")"
+          count="$(jq '.services | length' "$RUNNER_TEMP/plan.json")"
           for ((i = 0; i < count; i++)); do
-            jq --raw-output0 --argjson i "$i" '.services[$i] | .name, .service_account, .cloudsql // "", .health // ""' <<<"$PLAN" \
+            jq --raw-output0 --argjson i "$i" '.services[$i] | .name, .service_account, .cloudsql // "", .health // ""' "$RUNNER_TEMP/plan.json" \
               | mapfile -d '' -t service
-            jq --argjson i "$i" '.services[$i].env' <<<"$PLAN" >"$RUNNER_TEMP/env-$i.json"
+            jq --argjson i "$i" '.services[$i].env' "$RUNNER_TEMP/plan.json" >"$RUNNER_TEMP/env-$i.json"
             flags=(
               --image="$REGISTRY/app@$digest"
               --service-account="${service[1]}"
@@ -380,7 +558,7 @@ jobs:
           jq --raw-output0 --slurpfile release "$RUNNER_TEMP/release.json" '
             def list: if . == null or . == [] then "" else "^\u001f^" + join("\u001f") end;
             .jobs[] | .name, "\(.image)@\($release[0][.image].digest)", (.command | list), (.args | list)
-          ' <<<"$PLAN" | mapfile -d '' -t jobs
+          ' "$RUNNER_TEMP/plan.json" | mapfile -d '' -t jobs
           for ((i = 0; i < ${#jobs[@]}; i += 4)); do
             job_name="${jobs[i]}"
             job_image="${jobs[i + 1]}"
@@ -406,10 +584,17 @@ jobs:
           exit "$status"
 
       - name: Move traffic
+        env:
+          PROJECT: ${{ steps.plan.outputs.project }}
+          REGION: ${{ steps.plan.outputs.region }}
         run: |
           shopt -s lastpipe
           base_config="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
-          jq --raw-output0 '.services[].name' <<<"$PLAN" | mapfile -d '' -t services
+          jq --raw-output0 '.services[].name' "$RUNNER_TEMP/plan.json" | mapfile -d '' -t services
+          if (( ${#services[@]} == 0 )); then
+            echo "No services to shift traffic for (jobs-only deploy)."
+            exit 0
+          fi
           pids=()
           logs=()
           for i in "${!services[@]}"; do
@@ -434,6 +619,9 @@ jobs:
 
       # `gcloud artifacts docker tags add` moves a tag by deleting it and making it again, and the deploy identity can only update one.
       - name: Tag the release
+        env:
+          ENVIRONMENT: ${{ steps.plan.outputs.environment }}
+          REGISTRY: ${{ steps.plan.outputs.registry }}
         run: |
           shopt -s lastpipe
           base_config="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
@@ -479,18 +667,23 @@ jobs:
           exit "$status"
 
       - name: Summarize
+        env:
+          ENVIRONMENT: ${{ steps.plan.outputs.environment }}
+          BUILD_BACKEND: ${{ inputs.build_backend }}
         run: |
           {
-            echo "### Deployed ${GITHUB_SHA:0:7} to $ENVIRONMENT"
-            echo
-            echo "| Service | URL |"
-            echo "| --- | --- |"
-            jq --raw-output '.services[] | "| \(.name) | <\(.url)> |"' <<<"$PLAN"
-            if jq --exit-status '.jobs != []' <<<"$PLAN" > /dev/null; then
+            echo "### Deployed ${GITHUB_SHA:0:7} to $ENVIRONMENT (build backend: \`$BUILD_BACKEND\`)"
+            if jq --exit-status '.services != []' "$RUNNER_TEMP/plan.json" > /dev/null; then
+              echo
+              echo "| Service | URL |"
+              echo "| --- | --- |"
+              jq --raw-output '.services[] | "| \(.name) | <\(.url)> |"' "$RUNNER_TEMP/plan.json"
+            fi
+            if jq --exit-status '.jobs != []' "$RUNNER_TEMP/plan.json" > /dev/null; then
               echo
               echo "| Job | Image |"
               echo "| --- | --- |"
-              jq --raw-output '.jobs[] | "| \(.name) | \(.image) |"' <<<"$PLAN"
+              jq --raw-output '.jobs[] | "| \(.name) | \(.image) |"' "$RUNNER_TEMP/plan.json"
             fi
             echo
             echo "| Image | Digest |"

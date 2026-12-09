@@ -7,6 +7,10 @@ on:
         description: The app's PLATFORM variable, as the app registry writes it.
         type: string
         required: true
+      runs_on:
+        description: Runner label for the rollback job (defaults to ubuntu-24.04; private repos may pass self-hosted when the GCP Spot runner is enabled).
+        type: string
+        default: ubuntu-24.04
 
 permissions: {}
 
@@ -15,20 +19,22 @@ defaults:
     shell: bash
 
 jobs:
-  plan:
-    name: Plan
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
-    outputs:
-      plan: ${{ steps.plan.outputs.plan }}
+  rollback:
+    name: Roll back
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 30
+    permissions:
+      id-token: write
+    env:
+      CLOUDSDK_CORE_DISABLE_PROMPTS: "1"
+      CLOUDSDK_CORE_SHOULD_PROMPT_TO_ENABLE_API: "false"
     steps:
       - name: Check PLATFORM
         id: plan
         env:
           PLATFORM: ${{ inputs.platform }}
         run: |
-          plan="$(jq --raw-input --slurp --compact-output --ascii-output --arg ref "$GITHUB_REF" '
+          jq --raw-input --slurp --compact-output --ascii-output --arg ref "$GITHUB_REF" '
             def matches($re): type == "string" and test("\\A(?:" + $re + ")\\z");
             def key: "[a-z][a-z0-9]*(?:-[a-z0-9]+)*";
             def resource: "[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?";
@@ -54,7 +60,8 @@ jobs:
             | if $problems == [] then . else $problems | fail end
             | if $ref == "refs/heads/main" then . else ["Only main rolls back production"] | fail end
             | [.services[] | select(.environment == "production") | .name] as $services
-            | if $services != [] then . else ["PLATFORM has no production service"] | fail end
+            | [.jobs[] | {name, image}] as $jobs
+            | if ($services != [] or $jobs != []) then . else ["PLATFORM has no production service or job"] | fail end
             | {
                 project,
                 region,
@@ -63,38 +70,32 @@ jobs:
                 service_account,
                 images: (.images | keys),
                 services: $services,
-                jobs: [.jobs[] | {name, image}]
+                jobs: $jobs
               }
-          ' <<<"$PLATFORM")"
-          echo "plan=$plan" >> "$GITHUB_OUTPUT"
+          ' <<<"$PLATFORM" >"$RUNNER_TEMP/plan.json"
 
-  rollback:
-    name: Roll back
-    needs: plan
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      id-token: write
-    env:
-      PLAN: ${{ needs.plan.outputs.plan }}
-      PROJECT: ${{ fromJSON(needs.plan.outputs.plan).project }}
-      REGION: ${{ fromJSON(needs.plan.outputs.plan).region }}
-      REGISTRY: ${{ fromJSON(needs.plan.outputs.plan).registry }}
-      CLOUDSDK_CORE_DISABLE_PROMPTS: "1"
-      CLOUDSDK_CORE_SHOULD_PROMPT_TO_ENABLE_API: "false"
-    steps:
+          jq --raw-output '
+            "project=\(.project)",
+            "region=\(.region)",
+            "registry=\(.registry)",
+            "workload_identity_provider=\(.workload_identity_provider)",
+            "service_account=\(.service_account)"
+          ' "$RUNNER_TEMP/plan.json" >> "$GITHUB_OUTPUT"
+
       - name: Sign in to Google Cloud
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
-          workload_identity_provider: ${{ fromJSON(needs.plan.outputs.plan).workload_identity_provider }}
-          service_account: ${{ fromJSON(needs.plan.outputs.plan).service_account }}
+          workload_identity_provider: ${{ steps.plan.outputs.workload_identity_provider }}
+          service_account: ${{ steps.plan.outputs.service_account }}
 
       # Each image goes back to its production-previous tag, and an image whose two tags already match stays as it is.
       - name: Find the previous release
         id: release
+        env:
+          REGISTRY: ${{ steps.plan.outputs.registry }}
         run: |
           shopt -s lastpipe
-          jq --raw-output0 '.images[]' <<<"$PLAN" | mapfile -d '' -t keys
+          jq --raw-output0 '.images[]' "$RUNNER_TEMP/plan.json" | mapfile -d '' -t keys
           echo '{}' > "$RUNNER_TEMP/rollback.json"
           for key in "${keys[@]}"; do
             gcloud artifacts docker images list "$REGISTRY/$key" --include-tags --format=json > "$RUNNER_TEMP/versions.json"
@@ -118,29 +119,40 @@ jobs:
       # Only the image changes, so the services keep their current settings.
       - name: Deploy services without traffic
         if: steps.release.outputs.app == 'true'
+        env:
+          PROJECT: ${{ steps.plan.outputs.project }}
+          REGION: ${{ steps.plan.outputs.region }}
+          REGISTRY: ${{ steps.plan.outputs.registry }}
         run: |
           shopt -s lastpipe
           digest="$(jq --raw-output '.app.to' "$RUNNER_TEMP/rollback.json")"
-          jq --raw-output0 '.services[]' <<<"$PLAN" | mapfile -d '' -t services
+          jq --raw-output0 '.services[]' "$RUNNER_TEMP/plan.json" | mapfile -d '' -t services
           for name in "${services[@]}"; do
             gcloud run deploy "$name" --image="$REGISTRY/app@$digest" --no-traffic --region="$REGION" --project="$PROJECT" --quiet
           done
 
       - name: Update jobs
+        env:
+          PROJECT: ${{ steps.plan.outputs.project }}
+          REGION: ${{ steps.plan.outputs.region }}
+          REGISTRY: ${{ steps.plan.outputs.registry }}
         run: |
           shopt -s lastpipe
           jq --raw-output0 --slurpfile release "$RUNNER_TEMP/rollback.json" '
             .jobs[] | .image as $key | select($release[0] | has($key)) | .name, $key, $release[0][$key].to
-          ' <<<"$PLAN" | mapfile -d '' -t jobs
+          ' "$RUNNER_TEMP/plan.json" | mapfile -d '' -t jobs
           for ((i = 0; i < ${#jobs[@]}; i += 3)); do
             gcloud run jobs update "${jobs[i]}" --image="$REGISTRY/${jobs[i + 1]}@${jobs[i + 2]}" --region="$REGION" --project="$PROJECT" --quiet
           done
 
       - name: Move traffic
         if: steps.release.outputs.app == 'true'
+        env:
+          PROJECT: ${{ steps.plan.outputs.project }}
+          REGION: ${{ steps.plan.outputs.region }}
         run: |
           shopt -s lastpipe
-          jq --raw-output0 '.services[]' <<<"$PLAN" | mapfile -d '' -t services
+          jq --raw-output0 '.services[]' "$RUNNER_TEMP/plan.json" | mapfile -d '' -t services
           for name in "${services[@]}"; do
             gcloud run services update-traffic "$name" --to-latest --region="$REGION" --project="$PROJECT" --quiet
           done
@@ -148,6 +160,8 @@ jobs:
       # production-previous stays where it is, so a second rollback in a row finds nothing to do.
       # `gcloud artifacts docker tags add` moves a tag by deleting it and making it again, and the deploy identity can only update one.
       - name: Tag the release
+        env:
+          REGISTRY: ${{ steps.plan.outputs.registry }}
         run: |
           shopt -s lastpipe
           IFS=/ read -r host project repository <<<"$REGISTRY"
@@ -167,5 +181,5 @@ jobs:
             jq --raw-output 'to_entries[] | "| \(.key) | \(.value.from_commit[:7]) | \(.value.to_commit[:7]) |"' "$RUNNER_TEMP/rollback.json"
             jq --raw-output --slurpfile release "$RUNNER_TEMP/rollback.json" '
               .images - ($release[0] | keys) | if . == [] then empty else "\nUnchanged, with no earlier release: \(join(", "))" end
-            ' <<<"$PLAN"
+            ' "$RUNNER_TEMP/plan.json"
           } >> "$GITHUB_STEP_SUMMARY"
