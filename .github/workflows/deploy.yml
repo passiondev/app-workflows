@@ -382,6 +382,7 @@ jobs:
 
           # Snapshot current release tags before Cloud Build pushes new digests.
           base_config="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
+          mkdir -p "$base_config"
           pids=()
           for key in "${keys[@]}"; do
             (
@@ -402,6 +403,12 @@ jobs:
           if (( status != 0 )); then
             exit "$status"
           fi
+
+          # Export a clean source tree without .git/ or google-github-actions/auth's gha-creds-*.json.
+          cb_source="$RUNNER_TEMP/cb-source"
+          rm -rf "$cb_source"
+          mkdir -p "$cb_source"
+          git archive HEAD | tar -x -C "$cb_source"
 
           # Generate a JSON Cloud Build config via jq (zero shell interpolation of untrusted values).
           jq --arg sa "projects/$PROJECT/serviceAccounts/$SERVICE_ACCOUNT" '
@@ -432,7 +439,7 @@ jobs:
               }
           ' "$RUNNER_TEMP/plan.json" >"$RUNNER_TEMP/cloudbuild.json"
 
-          gcloud builds submit . \
+          gcloud builds submit "$cb_source" \
             --project="$PROJECT" \
             --region="$REGION" \
             --config="$RUNNER_TEMP/cloudbuild.json" \
@@ -486,6 +493,7 @@ jobs:
         run: |
           shopt -s lastpipe
           base_config="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
+          mkdir -p "$base_config"
           digest="$(jq --raw-output '.app.digest' "$RUNNER_TEMP/release.json")"
 
           pids=()
@@ -590,6 +598,7 @@ jobs:
         run: |
           shopt -s lastpipe
           base_config="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
+          mkdir -p "$base_config"
           jq --raw-output0 '.services[].name' "$RUNNER_TEMP/plan.json" | mapfile -d '' -t services
           if (( ${#services[@]} == 0 )); then
             echo "No services to shift traffic for (jobs-only deploy)."
@@ -625,6 +634,7 @@ jobs:
         run: |
           shopt -s lastpipe
           base_config="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
+          mkdir -p "$base_config"
           IFS=/ read -r host project repository <<<"$REGISTRY"
           jq --raw-output0 'keys[]' "$RUNNER_TEMP/release.json" | mapfile -d '' -t keys
 
