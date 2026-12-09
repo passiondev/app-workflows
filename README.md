@@ -65,9 +65,9 @@ GitHub keeps only the newest pending run in a group, so a deploy queued behind a
 
 - `staging_release_evidence` (`boolean`, default `false`): attaches `staging-release-evidence.json` to the staging `app` digest before moving traffic.
 - `skip_scan` (`boolean`, default `false`): skips the built-in gitleaks + `npm audit` step and uses a shallow checkout (`fetch-depth: 1`). Set this only when the caller's own CI job already ran equivalent secret and dependency scans on the same commit.
-- `build_backend` (`string`, default `github`): where container images are built and pushed:
-  - `github`: builds in parallel on the Actions runner **before** Google Cloud sign-in, using Docker Buildx with GitHub Actions layer caching (`type=gha`, or native local BuildKit cache on self-hosted runners).
-  - `cloudbuild`: submits a parallel regional GCP Cloud Build (`us-east1`, right next to Artifact Registry) using Artifact Registry `:buildcache` tags and running as the app's own scoped deploy service account. Requires `cloudbuild.googleapis.com` and the Cloud Build IAM grants from `passiondev/apps`.
+- `build_backend` (`string`, default `cloudbuild`): where container images are built and pushed:
+  - `cloudbuild` *(default)*: submits a parallel regional GCP Cloud Build (`us-east1`, right next to Artifact Registry) using Artifact Registry `:buildcache` tags and running as the app's own scoped deploy service account (2,500 free build-min/month). Requires `cloudbuild.googleapis.com` and the Cloud Build IAM grants from `passiondev/apps`.
+  - `github` *(opt-out)*: builds in parallel on the Actions runner **before** Google Cloud sign-in, using Docker Buildx with GitHub Actions layer caching (`type=gha`, or native local BuildKit cache on self-hosted runners).
 - `runs_on` (`string`, default `ubuntu-24.04`): runner label for the job (e.g. `self-hosted` for private repos using the org's GCP Spot runner; never use self-hosted runners on public repos).
 
 ## What the registry provides
@@ -101,8 +101,8 @@ Everything runs inside a single `Deploy` job (eliminating the 2-minute per-job b
 1. **Check PLATFORM** runs before checkout and before Google sign-in, validating `PLATFORM`, `build_backend`, and the branch, then computing the environment, images, services, and jobs to deploy.
 2. **Scan** (unless `skip_scan: true`) runs before Google sign-in: gitleaks over the commit's full history and `npm audit --audit-level=critical` in every folder with a tracked `package-lock.json`.
 3. **Build & Push**:
-   - With `build_backend: github` (default), images build in parallel **before** Google sign-in with Buildx GHA layer caching (or warm local BuildKit cache on self-hosted runners), then push after sign-in tagged `<commit>-<environment>`.
-   - With `build_backend: cloudbuild`, after Google sign-in, `gcloud builds submit` builds and pushes all images in parallel in the app's GCP region using `:buildcache` layers and the app's own deploy service account.
+   - With `build_backend: cloudbuild` (default), after Google sign-in, `gcloud builds submit` builds and pushes all images in parallel from a clean `git archive HEAD` in the app's GCP region using `:buildcache` layers and the app's own deploy service account.
+   - With `build_backend: github` (opt-out), images build in parallel **before** Google sign-in with Buildx GHA layer caching (or warm local BuildKit cache on self-hosted runners), then push after sign-in tagged `<commit>-<environment>`.
 4. **Roll out**:
    1. It deploys each of the environment's services (if any) as a new revision without traffic, with the new image by digest, the runtime service account, the full environment, the Cloud SQL connection and a startup probe on the health path.
       An app without a health path gets Cloud Run's default TCP probe.
