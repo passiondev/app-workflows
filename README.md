@@ -59,11 +59,24 @@ An app without a staging service can drop it, since a push to it fails the plan.
 Both callers share one concurrency group per branch, so a rollback never runs alongside a deploy of main.
 GitHub keeps only the newest pending run in a group, so a deploy queued behind a running one replaces a rollback that was waiting too.
 
+## Optional inputs
+
+`deploy.yml` accepts optional inputs alongside `platform`:
+
+- `staging_release_evidence` (`boolean`, default `false`): attaches `staging-release-evidence.json` to the staging `app` digest before moving traffic.
+- `skip_scan` (`boolean`, default `false`): skips the built-in gitleaks + `npm audit` step and uses a shallow checkout (`fetch-depth: 1`). Set this only when the caller's own CI job already ran equivalent secret and dependency scans on the same commit.
+- `build_backend` (`string`, default `github`): where container images are built and pushed:
+  - `github`: builds in parallel on the Actions runner **before** Google Cloud sign-in, using Docker Buildx with GitHub Actions layer caching (`type=gha`, or native local BuildKit cache on self-hosted runners).
+  - `cloudbuild`: submits a parallel regional GCP Cloud Build (`us-east1`, right next to Artifact Registry) using Artifact Registry `:buildcache` tags and running as the app's own scoped deploy service account. Requires `cloudbuild.googleapis.com` and the Cloud Build IAM grants from `passiondev/apps`.
+- `runs_on` (`string`, default `ubuntu-24.04`): runner label for the job (e.g. `self-hosted` for private repos using the org's GCP Spot runner; never use self-hosted runners on public repos).
+
 ## What the registry provides
 
 `PLATFORM` is JSON with these fields:
 
+- `app`, optional app name (falls back to the Artifact Registry repository name).
 - `project`, `region` and `registry`, the app's project and its Artifact Registry repository.
+- `cloudbuild_bucket`, optional regional Cloud Build source staging bucket (defaults to `<project>-cloudbuild-source`).
 - `workload_identity_provider` and `service_account`, the app's deploy identity.
 - `images`, each production image key and its Dockerfile path, where `app` is always `Dockerfile`.
 - `staging_images`, optional companion artifacts to build and push alongside `app` on staging only.
@@ -71,31 +84,33 @@ GitHub keeps only the newest pending run in a group, so a deploy queued behind a
   This workflow does not run the companions; the registry manages their activation by digest.
 - `staging_branch`, or null when the app has no staging service.
 - `build_args`, the extra Docker build args for `production` and for `staging`.
-- `services`, each service's name, environment, runtime service account, full environment, Cloud SQL connection, health path and URL.
+- `services`, each service's name, environment, runtime service account, full environment, Cloud SQL connection, health path and URL (may be `{}` for production jobs-only apps).
 - `jobs`, each job's name, the image key it runs, and its `command` and `args`, each null or a list.
 
 The workload identity pool only issues tokens to runs of these two workflows at `refs/tags/v1`, from repositories in the organization.
 The app's deploy service account only trusts its own repository.
-It can push and tag images in the app's registry, deploy the app's services, update the app's jobs, and run as the app's runtime service accounts, and nothing else.
+It can push and tag images in the app's registry, run regional Cloud Builds for its own app, deploy the app's services, update the app's jobs, and run as the app's runtime service accounts, and nothing else.
 
 ## What a deploy does
 
 A push to main deploys production, and a push to the staging branch deploys staging.
 Any other ref fails.
 
-1. **Plan** checks `PLATFORM` and the branch, then works out the environment, images, services and jobs to deploy.
-2. **Scan** runs gitleaks over the commit's full history and `npm audit --audit-level=critical` in every folder with a tracked `package-lock.json`.
-3. **Deploy** runs once both pass:
-   1. It builds every production image on main, or `app` plus any `staging_images` on staging, with the environment's build args plus `APP_VERSION`, the commit, and `APP_ENV`, the environment.
-   2. It signs in to Google Cloud as the app's deploy service account.
-   3. It pushes each image, tagged `<commit>-<environment>`.
-   4. It deploys each of the environment's services as a new revision without traffic, with the new image by digest, the runtime service account, the full environment, the Cloud SQL connection and a startup probe on the health path.
+Everything runs inside a single `Deploy` job (eliminating the 2-minute per-job billing rounding tax of separate `Plan` and `Scan` VMs) while keeping the exact pre-auth security boundary:
+
+1. **Check PLATFORM** runs before checkout and before Google sign-in, validating `PLATFORM`, `build_backend`, and the branch, then computing the environment, images, services, and jobs to deploy.
+2. **Scan** (unless `skip_scan: true`) runs before Google sign-in: gitleaks over the commit's full history and `npm audit --audit-level=critical` in every folder with a tracked `package-lock.json`.
+3. **Build & Push**:
+   - With `build_backend: github` (default), images build in parallel **before** Google sign-in with Buildx GHA layer caching (or warm local BuildKit cache on self-hosted runners), then push after sign-in tagged `<commit>-<environment>`.
+   - With `build_backend: cloudbuild`, after Google sign-in, `gcloud builds submit` builds and pushes all images in parallel in the app's GCP region using `:buildcache` layers and the app's own deploy service account.
+4. **Roll out**:
+   1. It deploys each of the environment's services (if any) as a new revision without traffic, with the new image by digest, the runtime service account, the full environment, the Cloud SQL connection and a startup probe on the health path.
       An app without a health path gets Cloud Run's default TCP probe.
       Cloud Run waits for the probe, so a release that never gets healthy stops here, while the old revisions keep serving.
-   5. In production, it points every job at its new image, with the job's `command` and `args`.
-   6. It sends all traffic to the new revisions.
-   7. It tags the release, as described below.
-   8. It writes a summary with the services' URLs and the images' digests.
+   2. In production, it points every job at its new image, with the job's `command` and `args`.
+   3. It sends all traffic to the new revisions (skipped for jobs-only apps).
+   4. It tags the release, as described below.
+   5. It writes a summary with the build backend, services' URLs, jobs, and images' digests.
 
 An app can set `staging_release_evidence: true` and upload `staging-release-evidence.json` in an Actions artifact named `staging-release-evidence` from its required checks in the same run.
 The file must name the checked commit in `sourceSha` and be at most 2,010,000 bytes.
@@ -130,13 +145,11 @@ git push --force-with-lease origin <commit>:staging
 
 ## Security model
 
-Each run splits into jobs with only the access they need.
-Plan has no permissions and never checks out code.
-Scan can read the repo but can't reach Google Cloud.
-Deploy is the only job that can get a Google token, and it runs only after both pass.
+Every pre-auth gate (`Check PLATFORM`, `Scan`, and GitHub-hosted `Build images`) runs inside the job **before** `Sign in to Google Cloud`.
+If `PLATFORM` validation or scanning fails, the workflow exits before minting any Google OIDC token.
 
-Deploy builds every image before it signs in.
-That keeps Google credentials away from every Dockerfile step and dependency install, and keeps the credentials file the auth action writes into the workspace out of every build context.
+For `build_backend: github`, Docker builds complete before Google sign-in, keeping Google credentials away from every Dockerfile step and dependency install and out of every build context.
+For `build_backend: cloudbuild`, Cloud Build runs in GCP as the app's own scoped deploy service account (`serviceAccount` in the generated JSON config, with `CLOUD_LOGGING_ONLY` and zero shell interpolation of untrusted inputs).
 
 `PLATFORM` is untrusted, since anyone who can change the app repo's variables can change it.
 Plan checks every field the workflows use against a strict pattern and fails closed, with errors that name fields but never print values.
