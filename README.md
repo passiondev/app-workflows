@@ -84,12 +84,29 @@ GitHub keeps only the newest pending run in a group, so a deploy queued behind a
   This workflow does not run the companions; the registry manages their activation by digest.
 - `staging_branch`, or null when the app has no staging service.
 - `build_args`, the extra Docker build args for `production` and for `staging`.
-- `services`, each service's name, environment, runtime service account, full environment, Cloud SQL connection, health path and URL (may be `{}` for production jobs-only apps).
-- `jobs`, each job's name, the image key it runs, and its `command` and `args`, each null or a list.
+- `services`, each service's name, environment, runtime service account, full environment, Cloud SQL connection, health path, URL and FinOps `labels` (may be `{}` for production jobs-only apps).
+- `jobs`, each job's name, the image key it runs, FinOps `labels`, and its `command` and `args`, each null or a list.
 
 The workload identity pool only issues tokens to runs of these two workflows at `refs/tags/v1`, from repositories in the organization.
 The app's deploy service account only trusts its own repository.
 It can push and tag images in the app's registry, run regional Cloud Builds for its own app, deploy the app's services, update the app's jobs, and run as the app's runtime service accounts, and nothing else.
+
+### FinOps labels
+
+`passiondev/apps` writes a `labels` object under each `services.<key>` and `jobs.<key>`. A production service or job could include the following field.
+
+```json
+{"labels": {"app": "store", "owner": "web-team", "dept": "engineering", "env": "prod"}}
+```
+
+Both workflows validate all entries before Google sign-in. Each non-null object must contain exactly these four keys.
+`app`, `owner` and `dept` must match `^[a-z0-9][a-z0-9-]{0,62}$`. Use `prod` for production services and jobs and `staging` for staging services.
+The label `env` is separate from the service's runtime environment variables.
+
+`deploy.yml` uses `--update-labels` and `--remove-labels=team,tier,cost-center,stack` on both `gcloud run deploy` and `gcloud run jobs update`.
+This updates the service and its revision, or the job and its execution template, so Cloud Run billing includes the labels. Other labels are preserved.
+While Terraform rolls out the updated `PLATFORM`, a missing or null `labels` field causes a warning at deploy time. That resource still deploys with neither label flag.
+Rollback only changes images and leaves labels in place.
 
 ## What a deploy does
 
