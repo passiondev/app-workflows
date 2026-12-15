@@ -103,9 +103,10 @@ Both workflows validate all entries before Google sign-in. Each non-null object 
 `app`, `owner` and `dept` must match `^[a-z0-9][a-z0-9-]{0,62}$`. Use `prod` for production services and jobs and `staging` for staging services.
 The label `env` is separate from the service's runtime environment variables.
 
-`deploy.yml` uses `--update-labels` and `--remove-labels=team,tier,cost-center,stack` on both `gcloud run deploy` and `gcloud run jobs update`.
-This updates the service and its revision, or the job and its execution template, so Cloud Run billing includes the labels. Other labels are preserved.
-While Terraform rolls out the updated `PLATFORM`, a missing or null `labels` field causes a warning at deploy time. That resource still deploys with neither label flag.
+`gcloud run deploy --update-labels` can skip the revision template when the service labels already match.
+To ensure Cloud Run billing includes the labels, `deploy.yml` reads each live resource and applies the image and labels together with `gcloud run services replace` or `gcloud run jobs replace`.
+It sets the four FinOps labels and removes `team`, `tier`, `cost-center` and `stack` from both `metadata.labels` and the revision or job execution template's `spec.template.metadata.labels`. It preserves out-of-band labels on the map where they were set.
+While Terraform rolls out the updated `PLATFORM`, a missing or null `labels` field causes a warning. The resource still deploys with its existing FinOps and legacy labels.
 Rollback only changes images and leaves labels in place.
 
 ## What a deploy does

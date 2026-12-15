@@ -538,70 +538,118 @@ jobs:
             logs+=("$RUNNER_TEMP/prep-evidence.log")
           fi
 
+          # Merge each label map independently, even if Terraform already set the resource labels.
+          # Omitting namespace avoids a projects.get lookup that deploy accounts cannot perform.
+          cat >"$RUNNER_TEMP/run-metadata.jq" <<'JQ'
+          def deploy_metadata($labels; $region; $nonce):
+            def merge_labels:
+              (. // {})
+              | if $labels != null then del(.team, .tier, ."cost-center", .stack) + $labels else . end;
+
+            del(.status, .metadata.namespace)
+            | .metadata.labels |= merge_labels
+            | .metadata.labels["cloud.googleapis.com/location"] //= $region
+            | .spec.template.metadata //= {}
+            | .spec.template.metadata.labels |= (merge_labels + {"client.knative.dev/nonce": $nonce});
+          JQ
+
           count="$(jq '.services | length' "$RUNNER_TEMP/plan.json")"
           for ((i = 0; i < count; i++)); do
-            jq --raw-output0 --argjson i "$i" '
-              .services[$i] | .name, .service_account, (.cloudsql // ""), (.health // ""), .key,
-                (.labels | if . == null then "" else to_entries | sort_by(.key) | map("\(.key)=\(.value)") | join(",") end)
-            ' "$RUNNER_TEMP/plan.json" \
-              | mapfile -d '' -t service
-            jq --argjson i "$i" '.services[$i].env' "$RUNNER_TEMP/plan.json" >"$RUNNER_TEMP/env-$i.json"
-            flags=(
-              --image="$REGISTRY/app@$digest"
-              --service-account="${service[1]}"
-              --env-vars-file="$RUNNER_TEMP/env-$i.json"
-              --no-traffic
-            )
-            if [[ -n "${service[2]}" ]]; then
-              flags+=(--set-cloudsql-instances="${service[2]}")
-            else
-              flags+=(--clear-cloudsql-instances)
+            svc_plan="$RUNNER_TEMP/svc-plan-$i.json"
+            jq --argjson i "$i" '.services[$i]' "$RUNNER_TEMP/plan.json" >"$svc_plan"
+            svc_name="$(jq -r '.name' "$svc_plan")"
+            if jq -e '.labels == null' "$svc_plan" >/dev/null; then
+              key="$(jq -r '.key' "$svc_plan")"
+              echo "::warning::PLATFORM.services[${key}].labels missing; skipping FinOps label update until passiondev/apps updates PLATFORM"
             fi
-            if [[ -n "${service[3]}" ]]; then
-              flags+=(--startup-probe="httpGet.path=${service[3]},periodSeconds=2,timeoutSeconds=2,failureThreshold=60")
-            else
-              flags+=(--startup-probe=)
-            fi
-            svc_name="${service[0]}"
-            svc_labels="${service[5]}"
-            if [[ -n "$svc_labels" ]]; then
-              flags+=(--update-labels="$svc_labels" "--remove-labels=team,tier,cost-center,stack")
-            else
-              echo "::warning::PLATFORM.services[${service[4]}].labels missing; skipping FinOps label update until passiondev/apps updates PLATFORM"
-            fi
+            printf -v nonce 'r%04x%04x%02x' "$RANDOM" "$RANDOM" "$i"
             (
               cfg="$RUNNER_TEMP/gcloud-svc-$i"
               cp -R "$base_config" "$cfg"
-              CLOUDSDK_CONFIG="$cfg" gcloud run deploy "$svc_name" "${flags[@]}" --region="$REGION" --project="$PROJECT" --quiet
+              CLOUDSDK_CONFIG="$cfg" gcloud run services describe "$svc_name" --region="$REGION" --project="$PROJECT" --format=json >"$RUNNER_TEMP/svc-live-$i.json"
+              jq -e -L "$RUNNER_TEMP" --slurpfile plan "$svc_plan" --arg image "$REGISTRY/app@$digest" \
+                --arg region "$REGION" --arg nonce "$nonce" '
+                include "run-metadata";
+
+                # Emulate --no-traffic before discarding status. Tagged targets stay independent.
+                def hold_traffic:
+                  def untagged: (.tag // "") == "";
+                  if any(.spec.traffic[]?; untagged and .latestRevision == true) then
+                    (.status.latestReadyRevisionName // "") as $latest
+                    | if $latest == "" then error("Service has no ready revision to hold traffic before shifting") else . end
+                    | .spec.traffic |= (
+                        map(select(untagged)
+                          | if .latestRevision == true then {revisionName: $latest, percent: (.percent // 0)} else . end)
+                        | group_by(.revisionName)
+                        | map(.[0] + {percent: (map(.percent // 0) | add)})
+                      ) + map(select(untagged | not))
+                  else . end;
+
+                $plan[0] as $svc
+                | hold_traffic
+                | deploy_metadata($svc.labels; $region; $nonce)
+                | del(.spec.template.metadata.name)
+                | .spec.template.metadata.annotations //= {}
+                | .spec.template.metadata.annotations |= (
+                    if ($svc.cloudsql // "") != "" then .["run.googleapis.com/cloudsql-instances"] = $svc.cloudsql
+                    else del(.["run.googleapis.com/cloudsql-instances"]) end
+                  )
+                | .spec.template.spec.serviceAccountName = $svc.service_account
+                | if (.spec.template.spec.containers | type == "array" and length > 0) then .
+                  else error("Service has no container") end
+                | .spec.template.spec.containers[0] |= (
+                    .image = $image
+                    | [(.env // [])[] | select(has("valueFrom"))] as $secrets
+                    | if any($secrets[]; .name as $name | $svc.env | has($name)) then
+                        error("Service environment variable conflicts with a secret reference")
+                      else . end
+                    | .env = ($secrets + ($svc.env | to_entries | sort_by(.key) | map({name: .key, value: .value})))
+                  )
+                | if ($svc.health // "") != "" then
+                    .spec.template.spec.containers[0].startupProbe = {
+                      httpGet: {path: $svc.health}, periodSeconds: 2, timeoutSeconds: 2, failureThreshold: 60
+                    }
+                  else del(.spec.template.spec.containers[0].startupProbe, .spec.template.metadata.labels["run.googleapis.com/startupProbeType"]) end
+              ' "$RUNNER_TEMP/svc-live-$i.json" >"$RUNNER_TEMP/svc-next-$i.json"
+              CLOUDSDK_CONFIG="$cfg" gcloud run services replace "$RUNNER_TEMP/svc-next-$i.json" --region="$REGION" --project="$PROJECT" --quiet
             ) >"$RUNNER_TEMP/prep-svc-$i.log" 2>&1 &
             pids+=("$!")
             logs+=("$RUNNER_TEMP/prep-svc-$i.log")
           done
 
-          # gcloud splits a list on the delimiter between the leading carets, and Plan makes sure no word holds a control character.
-          # An empty list resets the field to the image's own.
-          jq --raw-output0 --slurpfile release "$RUNNER_TEMP/release.json" '
-            def list: if . == null or . == [] then "" else "^\u001f^" + join("\u001f") end;
-            .jobs[] | .name, "\(.image)@\($release[0][.image].digest)", (.command | list), (.args | list), .key,
-              (.labels | if . == null then "" else to_entries | sort_by(.key) | map("\(.key)=\(.value)") | join(",") end)
-          ' "$RUNNER_TEMP/plan.json" | mapfile -d '' -t jobs
-          for ((i = 0; i < ${#jobs[@]}; i += 6)); do
-            job_name="${jobs[i]}"
-            job_image="${jobs[i + 1]}"
-            job_cmd="${jobs[i + 2]}"
-            job_args="${jobs[i + 3]}"
-            job_labels="${jobs[i + 5]}"
-            flags=()
-            if [[ -n "$job_labels" ]]; then
-              flags+=(--update-labels="$job_labels" "--remove-labels=team,tier,cost-center,stack")
-            else
-              echo "::warning::PLATFORM.jobs[${jobs[i + 4]}].labels missing; skipping FinOps label update until passiondev/apps updates PLATFORM"
+          job_count="$(jq '.jobs | length' "$RUNNER_TEMP/plan.json")"
+          for ((i = 0; i < job_count; i++)); do
+            job_plan="$RUNNER_TEMP/job-plan-$i.json"
+            jq --argjson i "$i" '.jobs[$i]' "$RUNNER_TEMP/plan.json" >"$job_plan"
+            job_name="$(jq -r '.name' "$job_plan")"
+            image="$(jq -r '.image' "$job_plan")"
+            job_digest="$(jq -r --arg image "$image" '.[$image].digest' "$RUNNER_TEMP/release.json")"
+            job_image="$REGISTRY/$image@$job_digest"
+            if jq -e '.labels == null' "$job_plan" >/dev/null; then
+              key="$(jq -r '.key' "$job_plan")"
+              echo "::warning::PLATFORM.jobs[${key}].labels missing; skipping FinOps label update until passiondev/apps updates PLATFORM"
             fi
+            printf -v nonce 'r%04x%04x%02x' "$RANDOM" "$RANDOM" "$((count + i))"
             (
               cfg="$RUNNER_TEMP/gcloud-job-$i"
               cp -R "$base_config" "$cfg"
-              CLOUDSDK_CONFIG="$cfg" gcloud run jobs update "$job_name" --image="$REGISTRY/$job_image" --command="$job_cmd" --args="$job_args" \
-                "${flags[@]}" --region="$REGION" --project="$PROJECT" --quiet
+              CLOUDSDK_CONFIG="$cfg" gcloud run jobs describe "$job_name" --region="$REGION" --project="$PROJECT" --format=json >"$RUNNER_TEMP/job-live-$i.json"
+              jq -e -L "$RUNNER_TEMP" --slurpfile plan "$job_plan" --arg image "$job_image" \
+                --arg region "$REGION" --arg nonce "$nonce" '
+                include "run-metadata";
+
+                $plan[0] as $job
+                | deploy_metadata($job.labels; $region; $nonce)
+                | if (.spec.template.spec.template.spec.containers | type == "array" and length > 0) then .
+                  else error("Job has no container") end
+                | .spec.template.spec.template.spec.containers[0] |= (
+                    .image = $image
+                    | if $job.command == null then del(.command) else .command = $job.command end
+                    | if $job.args == null or $job.args == [] then del(.args) else .args = $job.args end
+                  )
+              ' "$RUNNER_TEMP/job-live-$i.json" >"$RUNNER_TEMP/job-next-$i.json"
+              # Jobs replace takes its region from the location label.
+              CLOUDSDK_CONFIG="$cfg" gcloud run jobs replace "$RUNNER_TEMP/job-next-$i.json" --project="$PROJECT" --quiet
             ) >"$RUNNER_TEMP/prep-job-$i.log" 2>&1 &
             pids+=("$!")
             logs+=("$RUNNER_TEMP/prep-job-$i.log")
