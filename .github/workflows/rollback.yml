@@ -41,6 +41,12 @@ jobs:
             def project: "[a-z][a-z0-9-]{4,28}[a-z0-9]";
             def region: "[a-z]+-[a-z]+[0-9]+";
             def account: "[a-z][a-z0-9-]{4,28}[a-z0-9]@" + project + "\\.iam\\.gserviceaccount\\.com";
+            def valid_labels($expected_env):
+              .labels | . == null or (
+                type == "object" and keys == ["app", "dept", "env", "owner"]
+                and (.env | IN("prod", "staging", "dev", "test")) and .env == $expected_env
+                and all((.app, .owner, .dept); matches("[a-z0-9][a-z0-9-]{0,62}"))
+              );
             def check($field; valid): if valid then empty else "PLATFORM.\($field) is missing or invalid" end;
             def fail: map("::error::\(.)\n") | add | halt_error(1);
 
@@ -51,8 +57,10 @@ jobs:
               check("service_account"; .service_account | matches(account)),
               check("registry"; .registry | matches(region + "-docker\\.pkg\\.dev/" + project + "/" + resource)),
               check("images"; .images | type == "object" and has("app") and all(keys[]; matches(key))),
-              check("services"; .services | type == "object" and all(.[]; type == "object" and (.name | matches(resource)) and (.environment == "production" or .environment == "staging"))),
-              check("jobs"; .images as $images | .jobs | type == "object" and all(.[]; type == "object" and (.name | matches(resource)) and (.image as $image | $images | type == "object" and ($image | type == "string") and has($image))));
+              check("services"; .services | type == "object" and all(.[]; type == "object" and (.name | matches(resource)) and (.environment == "production" or .environment == "staging")
+                and valid_labels(if .environment == "production" then "prod" else .environment end))),
+              check("jobs"; .images as $images | .jobs | type == "object" and all(.[]; type == "object" and (.name | matches(resource)) and valid_labels("prod")
+                and (.image as $image | $images | type == "object" and ($image | type == "string") and has($image))));
 
             (try fromjson catch null)
             | if type == "object" then . else ["PLATFORM must hold one JSON object"] | fail end
