@@ -34,6 +34,16 @@ jobs:
         env:
           PLATFORM: ${{ inputs.platform }}
         run: |
+          if [[ -z "${PLATFORM//[[:space:]]/}" ]]; then
+            message="This app has not been set up on Passion's app platform yet (PLATFORM is not configured), so there is nothing to roll back."
+            message+=" It may still be waiting for Tech Team approval."
+            echo "::error::$message"
+            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+              printf '## Nothing to roll back\n\n%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 1
+          fi
+
           jq --raw-input --slurp --compact-output --ascii-output --arg ref "$GITHUB_REF" '
             def matches($re): type == "string" and test("\\A(?:" + $re + ")\\z");
             def key: "[a-z][a-z0-9]*(?:-[a-z0-9]+)*";
