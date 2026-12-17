@@ -98,11 +98,14 @@ class PlatformLabels(unittest.TestCase):
             capture_output=True, text=True,
         )
 
-    def check(self, workflow="deploy", branch="main", valid=True):
-        result = self.run_step(
-            self.steps[workflow]["Check PLATFORM"], PLATFORM=json.dumps(self.platform),
+    def run_check(self, workflow, branch="main", **env):
+        return self.run_step(
+            self.steps[workflow]["Check PLATFORM"], **env,
             BUILD_BACKEND="cloudbuild", GITHUB_REF=f"refs/heads/{branch}", GITHUB_SHA="a" * 40,
         )
+
+    def check(self, workflow="deploy", branch="main", valid=True):
+        result = self.run_check(workflow, branch, PLATFORM=json.dumps(self.platform))
         plan = (self.root / "plan.json").read_text()
         if not valid:
             self.assertNotEqual(result.returncode, 0)
@@ -116,6 +119,65 @@ class PlatformLabels(unittest.TestCase):
         for steps in self.steps.values():
             names = list(steps)
             self.assertLess(names.index("Check PLATFORM"), names.index("Sign in to Google Cloud"))
+
+    def test_unconfigured_platform(self):
+        summary = self.root / "summary"
+        for workflow in self.steps:
+            for value in (None, "", " \n\t "):
+                with self.subTest(workflow=workflow, value=value):
+                    summary.write_text("Previous note\n")
+                    env = {} if value is None else {"PLATFORM": value}
+                    result = self.run_check(workflow, GITHUB_STEP_SUMMARY=str(summary), **env)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stderr, "")
+                    self.assertNotIn("PLATFORM must hold one JSON object", result.stdout)
+                    self.assertTrue(result.stdout.startswith("::error::"))
+                    message = result.stdout[len("::error::"):].strip()
+                    self.assertIn("has not been set up on Passion's app platform yet", message)
+                    self.assertIn("PLATFORM is not configured", message)
+                    if workflow == "deploy":
+                        self.assertIn("is waiting for Tech Team approval", message)
+                        self.assertIn("You don't need to do anything", message)
+                        self.assertIn("deploys will run automatically", message)
+                    else:
+                        self.assertIn("may still be waiting for Tech Team approval", message)
+                        self.assertIn("nothing to roll back", message)
+                    note = summary.read_text()
+                    self.assertTrue(note.startswith("Previous note\n## "))
+                    self.assertIn(message, note)
+                    self.assertFalse((self.root / "plan.json").exists())
+                    self.assertFalse((self.root / "output").exists())
+
+    def test_empty_platform_without_summary(self):
+        for workflow in self.steps:
+            with self.subTest(workflow=workflow):
+                result = self.run_check(workflow, PLATFORM="")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("PLATFORM is not configured", result.stdout)
+                self.assertEqual(result.stderr, "")
+
+    def test_invalid_platform_json(self):
+        summary = self.root / "summary"
+        for workflow in self.steps:
+            for value in ("{", "[]", "123", "null"):
+                with self.subTest(workflow=workflow, value=value):
+                    result = self.run_check(workflow, PLATFORM=value, GITHUB_STEP_SUMMARY=str(summary))
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("::error::PLATFORM must hold one JSON object", result.stderr)
+                    self.assertFalse(summary.exists())
+
+    def test_configured_platform(self):
+        summary = self.root / "summary"
+        for workflow in self.steps:
+            with self.subTest(workflow=workflow):
+                result = self.run_check(workflow, PLATFORM=json.dumps(self.platform),
+                                        GITHUB_STEP_SUMMARY=str(summary))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for name in ("plan.json", "output"):
+                    path = self.root / name
+                    self.assertTrue(path.read_text().strip())
+                    path.unlink()
+                self.assertFalse(summary.exists())
 
     def test_plans(self):
         self.platform["services"]["web"]["labels"]["app"] = "1" * 63

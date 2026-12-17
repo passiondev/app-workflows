@@ -55,6 +55,16 @@ jobs:
             exit 1
           fi
 
+          if [[ -z "${PLATFORM//[[:space:]]/}" ]]; then
+            message="This app is waiting for Tech Team approval and has not been set up on Passion's app platform yet (PLATFORM is not configured)."
+            message+=" You don't need to do anything. Once the Tech Team approves your request, deploys will run automatically."
+            echo "::error::$message"
+            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+              printf '## Waiting for Tech Team approval\n\n%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 1
+          fi
+
           jq --raw-input --slurp --compact-output --ascii-output --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" '
             def matches($re): type == "string" and test("\\A(?:" + $re + ")\\z");
             def key: "[a-z][a-z0-9]*(?:-[a-z0-9]+)*";
